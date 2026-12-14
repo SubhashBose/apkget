@@ -1,0 +1,81 @@
+name: autotag-release
+
+# Creates the vX.Y.Z tag and releases it; GoReleaser builds the tag into the
+# binary as main.version.
+#
+# - Push to main: tag the commit with the next patch version and release it.
+# - Run manually (Actions > autotag-release > Run workflow): enter a version
+#   such as 1.4.0 to release exactly that, or leave it empty to bump the patch
+#   number.
+#
+# Tags you push yourself are released by release.yml, not here. Tags pushed by
+# this workflow use GITHUB_TOKEN, which does not trigger release.yml, so each
+# version is released once.
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release, e.g. 1.4.0. Leave empty to bump the last number of the latest tag.'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+# Two quick pushes must not compute the same next version.
+concurrency:
+  group: autotag-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: git fetch --force --tags
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+      - name: Test
+        run: go test ./...
+
+      - name: Decide version
+        id: version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: bash .github/scripts/next-version.sh >> "$GITHUB_OUTPUT"
+
+      - name: Skip already released commit
+        if: steps.version.outputs.skip == 'true'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: echo "::notice::This commit is already tagged $TAG; nothing to release."
+
+      - name: Create tag
+        if: steps.version.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "Release $TAG"
+          git push origin "refs/tags/$TAG"
+
+      - name: GoReleaser
+        if: steps.version.outputs.skip != 'true'
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          distribution: goreleaser
+          version: '~> v2'
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # A commit can carry more than one tag; release the one chosen above.
+          GORELEASER_CURRENT_TAG: ${{ steps.version.outputs.tag }}

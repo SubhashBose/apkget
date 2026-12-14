@@ -641,12 +641,15 @@ func (s *UptodownSource) downloadWeb(ctx context.Context, packageName, dir, vers
 	}
 	downloadPage, _, err := s.get(ctx, selectedPage, uptodownBrowserHeaders(versionsURL))
 	if err != nil {
-		return DownloadResult{}, fmt.Errorf("fetch XAPK download page: %w", err)
+		return DownloadResult{}, fmt.Errorf("fetch %s download page: %w", strings.ToUpper(ext), err)
 	}
 	metadata, err := parseUptodownDownloadMetadata(downloadPage)
 	if err != nil {
 		return DownloadResult{}, err
 	}
+	// The download page can override the versions list's label, but only
+	// through explicit markers. The downloaded file has the final say below.
+	ext = uptodownArtifactType(ext, metadata)
 	directURL := metadata.DirectURL
 	if directURL == "" {
 		// Current pages expose app/file tokens instead of a direct URL. Resolve
@@ -660,11 +663,8 @@ func (s *UptodownSource) downloadWeb(ctx context.Context, packageName, dir, vers
 			metadata.SHA256 = apiSHA
 		}
 	}
-	if metadata.FileType != "" && !strings.EqualFold(metadata.FileType, ext) {
-		return DownloadResult{}, fmt.Errorf("download page reports %s instead of %s", metadata.FileType, ext)
-	}
 	if metadata.SHA256 == "" {
-		return DownloadResult{}, errors.New("XAPK page did not expose a SHA256")
+		return DownloadResult{}, fmt.Errorf("%s download page did not expose a SHA256", strings.ToUpper(ext))
 	}
 
 	path := filepath.Join(dir, sanitizeFilename(packageName)+"-"+sanitizeFilename(target.Version)+"."+ext)
@@ -672,15 +672,24 @@ func (s *UptodownSource) downloadWeb(ctx context.Context, packageName, dir, vers
 	if err != nil {
 		return DownloadResult{}, err
 	}
-	if ext == "xapk" {
-		if err := validateXAPK(path); err != nil {
-			_ = os.Remove(path)
-			return DownloadResult{}, fmt.Errorf("downloaded artifact is not a valid XAPK: %w", err)
-		}
-	}
 	if !strings.EqualFold(metadata.SHA256, actualSHA) {
 		_ = os.Remove(path)
-		return DownloadResult{}, fmt.Errorf("XAPK SHA256 mismatch: expected %s, got %s", metadata.SHA256, actualSHA)
+		return DownloadResult{}, fmt.Errorf("%s SHA256 mismatch: expected %s, got %s", strings.ToUpper(ext), metadata.SHA256, actualSHA)
+	}
+	// Uptodown's labels are unreliable (the same file can be listed as APK and
+	// XAPK), so name the file after what the archive actually contains.
+	actualExt, err := detectAndroidArchiveType(path)
+	if err != nil {
+		_ = os.Remove(path)
+		return DownloadResult{}, fmt.Errorf("downloaded artifact is neither an APK nor an XAPK: %w", err)
+	}
+	if actualExt != ext {
+		renamed := strings.TrimSuffix(path, "."+ext) + "." + actualExt
+		if err := os.Rename(path, renamed); err != nil {
+			_ = os.Remove(path)
+			return DownloadResult{}, err
+		}
+		path = renamed
 	}
 	return sourceResult(s.Name(), packageName, target.Version, path, size, actualSHA), nil
 }
@@ -994,6 +1003,19 @@ func parseUptodownVersionsPage(page string) ([]uptodownVersion, error) {
 	return versions, nil
 }
 
+// uptodownArtifactType returns the file type to save, preferring what the
+// download page reports over the type guessed from the versions list.
+func uptodownArtifactType(expected string, metadata uptodownDownloadMetadata) string {
+	if metadata.OnlyXAPK == "1" {
+		return "xapk"
+	}
+	switch reported := strings.ToLower(metadata.FileType); reported {
+	case "apk", "xapk":
+		return reported
+	}
+	return expected
+}
+
 func uptodownXAPKVariantPage(rawURL string) string {
 	rawURL = strings.TrimRight(strings.TrimSpace(rawURL), "/")
 	if strings.HasSuffix(rawURL, "-x") {
@@ -1001,6 +1023,8 @@ func uptodownXAPKVariantPage(rawURL string) string {
 	}
 	return rawURL + "-x"
 }
+
+var uptodownNonVisibleRE = regexp.MustCompile(`(?is)<(style|script)\b[^>]*>.*?</(style|script)>`)
 
 func parseUptodownDownloadMetadata(page string) (uptodownDownloadMetadata, error) {
 	var metadata uptodownDownloadMetadata
@@ -1026,10 +1050,13 @@ func parseUptodownDownloadMetadata(page string) (uptodownDownloadMetadata, error
 		}
 	}
 	if metadata.FileType == "" {
-		plain := strings.ToLower(stripUptodownTags(page))
-		if strings.Contains(plain, "file type xapk") || strings.Contains(plain, " xapk ") {
+		// Search visible text only. Uptodown pages embed CSS such as
+		// ".notice.xapk", so scanning the raw page would report XAPK for
+		// every download.
+		plain := strings.ToLower(stripUptodownTags(uptodownNonVisibleRE.ReplaceAllString(page, " ")))
+		if strings.Contains(plain, "file type xapk") {
 			metadata.FileType = "xapk"
-		} else if strings.Contains(plain, "file type apk") || strings.Contains(plain, " apk ") {
+		} else if strings.Contains(plain, "file type apk") {
 			metadata.FileType = "apk"
 		}
 	}

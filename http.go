@@ -122,14 +122,30 @@ func getText(ctx context.Context, client *http.Client, rawURL string, headers ht
 	return string(body), resp, nil
 }
 
+// downloadStallTimeout cancels a file download that receives no bytes for this
+// long. It replaces http.Client.Timeout for file downloads, because that
+// timeout also covers reading the body and would cut off any large artifact
+// that takes longer than the page-fetch timeout to transfer.
+var downloadStallTimeout = 60 * time.Second
+
+var errDownloadStalled = errors.New("download stalled: no data received")
+
 func downloadFile(ctx context.Context, client *http.Client, rawURL, dest string, headers http.Header) (int64, string, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	req, err := newRequest(ctx, http.MethodGet, rawURL, headers)
 	if err != nil {
 		return 0, "", err
 	}
-	resp, err := client.Do(req)
+	// Keep the transport's dial, TLS and response-header timeouts, but let the
+	// body take as long as it needs while data keeps arriving.
+	noDeadline := *client
+	noDeadline.Timeout = 0
+	stall := time.AfterFunc(downloadStallTimeout, func() { cancel(errDownloadStalled) })
+	defer stall.Stop()
+	resp, err := noDeadline.Do(req)
 	if err != nil {
-		return 0, "", err
+		return 0, "", stalledError(ctx, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -160,10 +176,10 @@ func downloadFile(ctx context.Context, client *http.Client, rawURL, dest string,
 		defer progress.finish()
 	}
 	w := io.MultiWriter(writers...)
-	n, copyErr := io.Copy(w, resp.Body)
+	n, copyErr := io.Copy(w, &stallReader{r: resp.Body, timer: stall, timeout: downloadStallTimeout})
 	closeErr := f.Close()
 	if copyErr != nil {
-		return n, "", copyErr
+		return n, "", stalledError(ctx, copyErr)
 	}
 	if closeErr != nil {
 		return n, "", closeErr
@@ -207,4 +223,28 @@ func sanitizeFilename(value string) string {
 
 func sourceResult(source, packageName, version, path string, size int64, sum string) DownloadResult {
 	return DownloadResult{Path: path, Package: packageName, Version: version, Source: source, Size: size, SHA256: sum}
+}
+
+// stallReader pushes the stall deadline back every time data arrives.
+type stallReader struct {
+	r       io.Reader
+	timer   *time.Timer
+	timeout time.Duration
+}
+
+func (s *stallReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if n > 0 {
+		s.timer.Reset(s.timeout)
+	}
+	return n, err
+}
+
+// stalledError reports a stall instead of the generic context-canceled error
+// the transport returns when the stall timer fires.
+func stalledError(ctx context.Context, err error) error {
+	if errors.Is(context.Cause(ctx), errDownloadStalled) {
+		return fmt.Errorf("%w after %s", errDownloadStalled, downloadStallTimeout)
+	}
+	return err
 }

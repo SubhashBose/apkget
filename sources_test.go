@@ -51,3 +51,41 @@ func TestUptodownSlugGuessesFromDisplayName(t *testing.T) {
 		t.Fatalf("uptodownSlugGuesses(TikTok) = %v, want tiktok first", guesses)
 	}
 }
+
+func TestUptodownArtifactTypePrefersDownloadPage(t *testing.T) {
+	cases := []struct {
+		name     string
+		expected string
+		metadata uptodownDownloadMetadata
+		want     string
+	}{
+		{"list says apk, page says xapk", "apk", uptodownDownloadMetadata{FileType: "xapk"}, "xapk"},
+		{"list says apk, page is xapk only", "apk", uptodownDownloadMetadata{OnlyXAPK: "1"}, "xapk"},
+		{"list says xapk, page says apk", "xapk", uptodownDownloadMetadata{FileType: "apk"}, "apk"},
+		{"page reports nothing", "apk", uptodownDownloadMetadata{}, "apk"},
+		{"page reports unknown type", "xapk", uptodownDownloadMetadata{FileType: "apks"}, "xapk"},
+	}
+	for _, tc := range cases {
+		if got := uptodownArtifactType(tc.expected, tc.metadata); got != tc.want {
+			t.Errorf("%s: uptodownArtifactType(%q, %+v) = %q, want %q", tc.name, tc.expected, tc.metadata, got, tc.want)
+		}
+	}
+}
+
+// Uptodown pages embed CSS such as ".notice.xapk"; it must not make every
+// download look like an XAPK.
+func TestParseUptodownDownloadMetadataIgnoresStyles(t *testing.T) {
+	page := `<style>.notice.xapk { margin: 0 10px; } .notice.xapk div { color: red; }</style>` +
+		`<button id="detail-download-button" data-app-id="16806" data-file-id="1242736519" data-only-xapk="0"><strong>Download</strong></button>` +
+		`<script>var kind = " xapk ";</script>`
+	metadata, err := parseUptodownDownloadMetadata(page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metadata.FileType != "" {
+		t.Fatalf("FileType = %q, want empty (no visible file type on the page)", metadata.FileType)
+	}
+	if got := uptodownArtifactType("apk", metadata); got != "apk" {
+		t.Fatalf("uptodownArtifactType() = %q, want apk", got)
+	}
+}
