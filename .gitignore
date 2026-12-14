@@ -39,3 +39,7 @@ go.work.sum
 *.conf
 *.yaml
 README.pdf
+
+# Vendored dependencies are committed whole; never let the patterns above
+# (e.g. coverage.*, *.yaml) drop files from vendor/.
+!vendor/**
